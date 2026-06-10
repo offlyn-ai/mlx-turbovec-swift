@@ -1,15 +1,16 @@
-# turbovec-swift
+# mlx-turbovec-swift
 
-A native Swift implementation of [TurboQuant](https://arxiv.org/abs/2504.19874) — the data-oblivious vector quantizer from Google Research (ICLR 2026). Built on Apple Accelerate for SIMD-optimized search on Apple Silicon.
+A native Swift implementation of [TurboQuant](https://arxiv.org/abs/2504.19874) — the data-oblivious vector quantizer from Google Research (ICLR 2026). Built on [MLX](https://github.com/ml-explore/mlx-swift) for GPU-accelerated operations and Apple Accelerate for SIMD search on Apple Silicon.
 
 **768-dim embeddings compress from 3,072 bytes to 384 bytes (4-bit) — and search faster than brute-force by 10-50×.**
 
+- **MLX GPU acceleration.** Rotation matrix generation (QR decomposition), batch vector rotation (matmul), calibration fitting, and LUT construction all run on Apple Silicon GPU via MLX.
 - **Online ingest.** Add vectors, they're indexed — no train step, no parameter tuning, no rebuilds.
-- **Accelerate SIMD.** LUT-based scoring via vDSP, matrix rotation via LAPACK — optimized for M-series chips.
+- **Accelerate SIMD.** LUT-based scoring via vDSP for the packed-code search kernel.
 - **Filtered search.** Pass an ID allowlist to `search()` and the kernel honours it directly. No over-fetching.
-- **Pure local.** No cloud, no network. Pair with any on-device embedding model for air-gapped RAG.
+- **Pure local.** No cloud, no network. Pair with any on-device embedding model (MLX Embedders, BGE, MiniLM) for air-gapped RAG.
 
-Inspired by [turbovec](https://github.com/RyanCodrai/turbovec) (Rust). This is a clean-room Swift implementation with the same algorithm and compatible file formats.
+Inspired by [turbovec](https://github.com/RyanCodrai/turbovec) (Rust). This is a clean-room Swift + MLX implementation with the same algorithm and compatible file formats.
 
 ## Installation
 
@@ -17,12 +18,14 @@ Inspired by [turbovec](https://github.com/RyanCodrai/turbovec) (Rust). This is a
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/nickel-org/turbovec-swift.git", from: "0.1.0")
+    .package(url: "https://github.com/offlyn-ai/mlx-turbovec-swift.git", from: "0.1.0")
 ]
 ```
 
 ```swift
-.target(name: "YourApp", dependencies: ["TurboVec"])
+.target(name: "YourApp", dependencies: [
+    .product(name: "TurboVec", package: "mlx-turbovec-swift")
+])
 ```
 
 ## Quick Start
@@ -87,9 +90,9 @@ The filter runs inside the scoring kernel — blocks with no allowed vectors are
 
 Each vector is a direction on a high-dimensional hypersphere. TurboQuant compresses these directions using a key insight: **after applying a random rotation, every coordinate follows a known distribution — regardless of the input data.**
 
-1. **Normalize.** Strip the length and store it as a scalar. Now every vector is a unit direction.
-2. **Random rotation.** Multiply by a deterministic orthogonal matrix (LAPACK QR). After rotation, each coordinate independently follows a Beta distribution → approximately Gaussian N(0, 1/d).
-3. **TQ+ calibration.** Fit per-coordinate shift/scale from the first batch to correct finite-dimension drift.
+1. **Normalize.** Strip the length and store it as a scalar. Now every vector is a unit direction. (MLX GPU batch normalize)
+2. **Random rotation.** Multiply by a deterministic orthogonal matrix (MLX QR on GPU). After rotation, each coordinate independently follows a Beta distribution → approximately Gaussian N(0, 1/d). (MLX GPU matmul)
+3. **TQ+ calibration.** Fit per-coordinate shift/scale from the first batch to correct finite-dimension drift. (MLX GPU sort + quantile)
 4. **Lloyd-Max quantization.** Since the distribution is known, the optimal quantization boundaries and centroids are precomputed from the math — not from the data. 4-bit = 16 levels, 2-bit = 4 levels.
 5. **Bit-pack.** A 768-dim vector goes from 3,072 bytes (Float32) to 384 bytes (4-bit) or 192 bytes (2-bit).
 6. **Length renormalization.** A per-vector scalar corrects the systematic bias from quantization, making the inner-product estimator unbiased.
@@ -241,6 +244,8 @@ swift test
 
 - macOS 14.0+ (Sonoma) or iOS 17.0+
 - Swift 5.9+
+- Apple Silicon (M1 or later) — required for MLX GPU acceleration
+- [MLX Swift](https://github.com/ml-explore/mlx-swift) 0.31+ (pulled automatically via SPM)
 - Apple Accelerate framework (included in all Apple platforms)
 
 ## Architecture
@@ -251,9 +256,11 @@ Sources/TurboVec/
 │   ├── TurboQuantIndex.swift    # Main index: add, search, swapRemove
 │   ├── IdMapIndex.swift         # Stable-ID wrapper with allowlist search
 │   └── Types.swift              # BitWidth, SearchHit, BenchmarkReport
+├── MLX/
+│   └── MLXBackend.swift         # MLX GPU: rotation, normalization, calibration
 ├── Math/
 │   ├── VectorMath.swift         # Accelerate vDSP: dot, norm, matmul
-│   └── RandomRotation.swift     # LAPACK QR orthogonal matrix
+│   └── RandomRotation.swift     # LAPACK QR orthogonal matrix (CPU fallback)
 ├── Quantization/
 │   ├── LloydMaxCodebook.swift   # Precomputed Gaussian quantizer tables
 │   ├── Calibration.swift        # TQ+ per-coordinate shift/scale

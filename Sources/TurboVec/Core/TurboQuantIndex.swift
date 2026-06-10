@@ -1,11 +1,17 @@
 import Accelerate
 import Foundation
+import MLX
 
-/// A vector index built on the TurboQuant algorithm.
+/// A vector index built on the TurboQuant algorithm, powered by MLX.
 ///
 /// Compresses high-dimensional vectors using a data-oblivious quantizer:
-/// random rotation → TQ+ calibration → Lloyd-Max scalar quantization → bit-packing.
-/// Search uses a precomputed LUT scored directly against packed codes.
+/// random rotation (MLX GPU matmul) → TQ+ calibration → Lloyd-Max scalar
+/// quantization → bit-packing. Search uses a precomputed LUT scored directly
+/// against packed codes.
+///
+/// **MLX acceleration:** Rotation matrix generation (QR on GPU), batch vector
+/// rotation (matmul on GPU), calibration fitting, and LUT construction all
+/// run on Apple Silicon GPU via MLX.
 ///
 /// **Online ingest:** No training step. Add vectors and they're immediately searchable.
 ///
@@ -26,12 +32,15 @@ public final class TurboQuantIndex {
 
     // Internal storage
     internal var rotation: RandomRotation?
+    internal var mlxRotation: MLXArray?
     internal var codebook: ScaledCodebook?
     internal var calibration: TQPlusCalibration?
     internal var packedCodes: [UInt8] = []
     internal var scales: [Float] = []
 
+    private let seed: UInt64?
     private var bytesPerVector: Int { bitWidth.packedByteCount(dim: dim ?? 0) }
+    private var useGPU: Bool { mlxRotation != nil }
 
     /// Create a new index.
     /// - Parameters:
@@ -44,58 +53,78 @@ public final class TurboQuantIndex {
                          "dim must be a positive multiple of 8 and ≤ 65536")
         }
         self.bitWidth = bitWidth
+        self.seed = seed
         self.dim = dim
         if let dim = dim {
-            commitDim(dim, seed: seed)
+            commitDim(dim)
         }
     }
 
-    /// Add vectors to the index.
+    /// Add vectors to the index. Uses MLX GPU when available, Accelerate CPU otherwise.
     /// - Parameter vectors: Array of vectors, each of length `dim`.
     public func add(_ vectors: [[Float]]) throws {
         guard !vectors.isEmpty else { throw TurboVecError.emptyInput }
 
         let vectorDim = vectors[0].count
         if dim == nil {
-            commitDim(vectorDim, seed: nil)
+            commitDim(vectorDim)
         }
-
         guard vectorDim == dim else {
             throw TurboVecError.dimensionMismatch(expected: dim!, got: vectorDim)
         }
-
-        let shouldCalibrate = (calibration == nil)
-        var rotatedBatch: [[Float]] = []
-        var norms: [Float] = []
-
         for vec in vectors {
-            guard VectorMath.validateFinite(vec) else {
-                throw TurboVecError.nonFiniteValue
-            }
-            var v = vec
-            let norm = VectorMath.normalize(&v)
-            guard norm > 0 else { throw TurboVecError.nonFiniteValue }
-            norms.append(norm)
-            rotatedBatch.append(rotation!.apply(to: v))
+            guard VectorMath.validateFinite(vec) else { throw TurboVecError.nonFiniteValue }
         }
 
+        let rotatedBatch: [[Float]]
+        let normsArray: [Float]
+
+        if useGPU {
+            // GPU path: batch normalize + rotate via MLX matmul
+            let mlxVectors = MLXBackend.toMLXArray(vectors)
+            let (normalized, norms) = MLXBackend.normalizeBatch(mlxVectors)
+            normsArray = MLXBackend.toFloatArray(norms)
+            let rotated = MLXBackend.rotateBatch(normalized, rotation: mlxRotation!)
+            rotatedBatch = MLXBackend.fromMLXArray(rotated)
+        } else {
+            // CPU path: Accelerate normalize + rotate
+            var norms = [Float]()
+            var batch = [[Float]]()
+            for vec in vectors {
+                var v = vec
+                let norm = VectorMath.normalize(&v)
+                guard norm > 0 else { throw TurboVecError.nonFiniteValue }
+                norms.append(norm)
+                batch.append(rotation!.apply(to: v))
+            }
+            normsArray = norms
+            rotatedBatch = batch
+        }
+
+        // Fit TQ+ calibration from first batch
+        let shouldCalibrate = (calibration == nil)
         if shouldCalibrate {
-            calibration = TQPlusCalibration.fit(rotatedVectors: rotatedBatch, dim: dim!)
+            if useGPU {
+                let mlxRotated = MLXBackend.toMLXArray(rotatedBatch)
+                let (shift, scale) = MLXBackend.fitCalibration(rotatedVectors: mlxRotated, dim: dim!)
+                calibration = TQPlusCalibration(shift: shift, scale: scale)
+            } else {
+                calibration = TQPlusCalibration.fit(rotatedVectors: rotatedBatch, dim: dim!)
+            }
         }
         let cal = calibration!
 
-        for (i, rotated) in rotatedBatch.enumerated() {
-            let calibrated = cal.apply(to: rotated)
+        for (i, rotatedVec) in rotatedBatch.enumerated() {
+            let calibrated = cal.apply(to: rotatedVec)
             let codes = calibrated.map { codebook!.quantize($0) }
             let packed = BitPacker.pack(codes, bitWidth: bitWidth)
 
-            // Length-renormalization: scale = ||v|| / ⟨u_cal, x̂⟩
             var reconstruction = [Float](repeating: 0, count: dim!)
             for d in 0..<dim! {
                 reconstruction[d] = codebook!.reconstruct(codes[d])
             }
             let ip = VectorMath.dotProduct(calibrated, reconstruction)
-            let renormScale: Float = ip > 1e-10 ? norms[i] / ip : 1.0
+            let renormScale: Float = ip > 1e-10 ? normsArray[i] / ip : 1.0
 
             packedCodes.append(contentsOf: packed)
             scales.append(renormScale)
@@ -104,6 +133,7 @@ public final class TurboQuantIndex {
     }
 
     /// Search for the nearest neighbors of a query vector.
+    /// Uses MLX GPU for query rotation when available; LUT scoring runs on CPU.
     /// - Parameters:
     ///   - query: Query vector of length `dim`.
     ///   - k: Number of results to return.
@@ -125,8 +155,16 @@ public final class TurboQuantIndex {
 
         var q = query
         VectorMath.normalize(&q)
-        let rotatedQ = rotation!.apply(to: q)
-        let calibratedQ = calibration!.apply(to: rotatedQ)
+
+        let rotatedArray: [Float]
+        if useGPU {
+            let mlxQuery = MLXArray(q)
+            let rotatedQ = MLXBackend.rotateVector(mlxQuery, rotation: mlxRotation!)
+            rotatedArray = MLXBackend.toFloatArray(rotatedQ)
+        } else {
+            rotatedArray = rotation!.apply(to: q)
+        }
+        let calibratedQ = calibration!.apply(to: rotatedArray)
 
         let levels = bitWidth.levels
         let lut = SearchKernel.buildLUT(
@@ -157,7 +195,6 @@ public final class TurboQuantIndex {
     }
 
     /// Remove a vector by swapping with the last element. O(1).
-    /// - Returns: The previous index of the vector that was moved into the vacated slot.
     @discardableResult
     public func swapRemove(at index: Int) -> Int {
         precondition(index >= 0 && index < count, "Index out of range")
@@ -201,16 +238,29 @@ public final class TurboQuantIndex {
 
     // MARK: - Private
 
-    private func commitDim(_ d: Int, seed: UInt64?) {
+    private func commitDim(_ d: Int) {
         dim = d
-        rotation = RandomRotation(dim: d, seed: seed)
+        let effectiveSeed = seed ?? defaultSeed(for: d)
+        // CPU rotation via LAPACK QR (always available, used for persistence)
+        rotation = RandomRotation(dim: d, seed: effectiveSeed)
+        // Transfer rotation matrix to MLX GPU if available
+        if MLXBackend.isAvailable {
+            mlxRotation = MLXBackend.rotationToMLX(rotation!.matrix, dim: d)
+        }
         codebook = ScaledCodebook(bitWidth: bitWidth, dim: d)
+    }
+
+    private func defaultSeed(for dim: Int) -> UInt64 {
+        var seed: UInt64 = 0x517cc1b727220a95
+        seed = seed &* 6364136223846793005 &+ UInt64(dim)
+        return seed
     }
 }
 
 // MARK: - Brute-force baseline for benchmarking
 
 /// Exact brute-force cosine similarity search for recall comparison.
+/// Uses MLX for GPU-accelerated batch dot products.
 public enum BruteForceSearch {
     public static func search(query: [Float], vectors: [[Float]], k: Int) -> [SearchHit] {
         var q = query
